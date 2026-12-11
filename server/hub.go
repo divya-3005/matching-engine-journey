@@ -22,9 +22,6 @@ const (
 	sendBufferSize = 256
 )
 
-// isAllowedOrigin reports whether a request's Origin is trusted. Requests without an
-// Origin header (curl, bots, tests) are allowed; browsers always send Origin on
-// WebSocket upgrades and on non-GET requests.
 func isAllowedOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -54,7 +51,7 @@ func isAllowedOrigin(r *http.Request) bool {
 
 var upgrader = websocket.Upgrader{CheckOrigin: isAllowedOrigin}
 
-// Client is a middleman between the websocket connection and the hub
+// Client represents a single subscribed WebSocket connection.
 type Client struct {
 	hub  *Hub
 	conn *websocket.Conn
@@ -67,21 +64,19 @@ func (c *Client) readPump() {
 		case c.hub.unregister <- c:
 		case <-c.hub.stop:
 		}
-		c.conn.Close()
+		_ = c.conn.Close()
 	}()
+
 	c.conn.SetReadLimit(maxMessageSize)
-	c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	c.conn.SetPongHandler(func(string) error {
-		c.conn.SetReadDeadline(time.Now().Add(pongWait))
-		return nil
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	})
 	c.conn.SetPingHandler(func(string) error {
-		c.conn.SetReadDeadline(time.Now().Add(pongWait))
-		return nil
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	})
 	for {
-		_, _, err := c.conn.ReadMessage()
-		if err != nil {
+		if _, _, err := c.conn.ReadMessage(); err != nil {
 			break
 		}
 	}
@@ -91,26 +86,26 @@ func (c *Client) writePump() {
 	ticker := time.NewTicker(pingPeriod)
 	defer func() {
 		ticker.Stop()
-		c.conn.Close()
+		_ = c.conn.Close()
 	}()
+
 	for {
 		select {
 		case message, ok := <-c.send:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if !ok {
-				// Hub closed the channel: write close frame from the dedicated writer goroutine
 				_ = c.conn.WriteMessage(
 					websocket.CloseMessage,
 					websocket.FormatCloseMessage(websocket.CloseNormalClosure, "connection closed"),
 				)
 				return
 			}
-			// Exactly one JSON event per WebSocket frame.
+			// Deliver one JSON payload per frame.
 			if err := c.conn.WriteMessage(websocket.TextMessage, message); err != nil {
 				return
 			}
 		case <-ticker.C:
-			c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
@@ -118,7 +113,7 @@ func (c *Client) writePump() {
 	}
 }
 
-// Hub maintains the set of active WebSocket clients and broadcasts messages
+// Hub fans out trade and book events to WebSocket clients without backpressuring the engine.
 type Hub struct {
 	clients    map[*Client]bool
 	broadcast  chan []byte
@@ -132,7 +127,7 @@ type Hub struct {
 	recentTrades map[string][]*engine.Trade
 }
 
-// NewHub creates a new Hub instance
+// NewHub initializes a WebSocket broadcast hub.
 func NewHub() *Hub {
 	return &Hub{
 		clients:      make(map[*Client]bool),
@@ -145,7 +140,7 @@ func NewHub() *Hub {
 	}
 }
 
-// Run listens on channels and handles client connections & non-blocking broadcasts
+// Run processes client registrations and broadcasts until Stop is called.
 func (h *Hub) Run() {
 	defer close(h.done)
 	for {
@@ -156,22 +151,19 @@ func (h *Hub) Run() {
 				delete(h.clients, client)
 			}
 			return
-
 		case client := <-h.register:
 			h.clients[client] = true
-
 		case client := <-h.unregister:
 			if _, ok := h.clients[client]; ok {
 				delete(h.clients, client)
 				close(client.send)
 			}
-
 		case message := <-h.broadcast:
 			for client := range h.clients {
 				select {
 				case client.send <- message:
 				default:
-					// Slow or wedged client buffer full: drop and unregister without blocking the hub
+					// Evict slow subscribers instead of blocking broadcast delivery.
 					close(client.send)
 					delete(h.clients, client)
 				}
@@ -180,7 +172,7 @@ func (h *Hub) Run() {
 	}
 }
 
-// Stop cleanly notifies and closes all connected clients, terminating the hub loop.
+// Stop closes all client channels and waits for the hub goroutine to exit.
 func (h *Hub) Stop() {
 	h.stopOnce.Do(func() {
 		close(h.stop)
@@ -188,10 +180,8 @@ func (h *Hub) Stop() {
 	<-h.done
 }
 
-// BroadcastJSON serializes any event to JSON and sends it to all clients.
-// It is non-blocking to prevent broadcast backpressure from ever blocking
-// the caller (such as an order book holding its mutex).
-func (h *Hub) BroadcastJSON(v interface{}) {
+// BroadcastJSON encodes v and queues it for delivery, dropping the event if full.
+func (h *Hub) BroadcastJSON(v any) {
 	data, err := json.Marshal(v)
 	if err != nil {
 		log.Printf("json marshal error: %v", err)
@@ -199,14 +189,13 @@ func (h *Hub) BroadcastJSON(v interface{}) {
 	}
 	select {
 	case <-h.stop:
-		return
 	case h.broadcast <- data:
 	default:
-		log.Printf("hub: broadcast queue full (%d), dropping event to protect engine throughput", cap(h.broadcast))
+		log.Printf("hub: broadcast queue full (%d), dropping event", cap(h.broadcast))
 	}
 }
 
-// RecordTrades appends executed trades to the symbol's in-memory trade history buffer.
+// RecordTrades keeps the latest 200 trades per symbol in chronological order.
 func (h *Hub) RecordTrades(symbol string, trades []*engine.Trade) {
 	if len(trades) == 0 {
 		return
@@ -214,8 +203,7 @@ func (h *Hub) RecordTrades(symbol string, trades []*engine.Trade) {
 	h.tradesMu.Lock()
 	defer h.tradesMu.Unlock()
 
-	list := h.recentTrades[symbol]
-	list = append(list, trades...)
+	list := append(h.recentTrades[symbol], trades...)
 	if len(list) > 200 {
 		trimmed := make([]*engine.Trade, 200)
 		copy(trimmed, list[len(list)-200:])
@@ -224,14 +212,14 @@ func (h *Hub) RecordTrades(symbol string, trades []*engine.Trade) {
 	h.recentTrades[symbol] = list
 }
 
-// ClearTrades removes all trade execution history across all symbols.
+// ClearTrades wipes recorded trade history across all symbols.
 func (h *Hub) ClearTrades() {
 	h.tradesMu.Lock()
 	defer h.tradesMu.Unlock()
 	h.recentTrades = make(map[string][]*engine.Trade)
 }
 
-// GetRecentTrades returns a copy of the recent trades recorded for a symbol.
+// GetRecentTrades returns a snapshot slice of recent trades for symbol.
 func (h *Hub) GetRecentTrades(symbol string) []*engine.Trade {
 	h.tradesMu.RLock()
 	defer h.tradesMu.RUnlock()

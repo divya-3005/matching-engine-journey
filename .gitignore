@@ -21,6 +21,5 @@ bin/
 *.log
 *.pprof
 matching-engine
-bin/
 server/bin/
 server/server

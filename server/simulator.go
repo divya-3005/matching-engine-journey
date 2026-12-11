@@ -9,16 +9,18 @@ import (
 	"github.com/divya-3005/OME/server/engine"
 )
 
+// MarketSimulator seeds initial book depth and submits periodic maker/taker orders.
 type MarketSimulator struct {
 	eng *engine.Engine
 	hub *Hub
 
 	mu      sync.Mutex
 	running bool
-	stop    chan struct{} // closed to stop the current run
-	done    chan struct{} // closed by the current run's goroutine when it exits
+	stop    chan struct{}
+	done    chan struct{}
 }
 
+// NewMarketSimulator creates a MarketSimulator attached to eng and hub.
 func NewMarketSimulator(eng *engine.Engine, hub *Hub) *MarketSimulator {
 	return &MarketSimulator{eng: eng, hub: hub}
 }
@@ -26,26 +28,22 @@ func NewMarketSimulator(eng *engine.Engine, hub *Hub) *MarketSimulator {
 func referenceMid(symbol string) (uint64, bool) {
 	switch symbol {
 	case "AAPL":
-		return 15000, true // $150.00
+		return 15000, true
 	case "TSLA":
-		return 24000, true // $240.00
+		return 24000, true
 	case "BTC-USD":
-		return 6400000, true // $64,000.00
+		return 6400000, true
 	}
 	return 0, false
 }
 
 func tickSize(symbol string) uint64 {
-	switch symbol {
-	case "BTC-USD":
-		return 1000 // $10.00 per level
-	default:
-		return 10 // $0.10 per level
+	if symbol == "BTC-USD" {
+		return 1000
 	}
+	return 10
 }
 
-// placeLadder rests 10 limit orders stepping away from anchor by tickSize per level
-// (below anchor for buys, above anchor for sells).
 func (sim *MarketSimulator) placeLadder(symbol string, side engine.Side, anchor uint64) {
 	step := tickSize(symbol)
 	for i := 1; i <= 10; i++ {
@@ -53,7 +51,7 @@ func (sim *MarketSimulator) placeLadder(symbol string, side engine.Side, anchor 
 		var price uint64
 		if side == engine.Buy {
 			if anchor <= diff {
-				break // never place a zero or wrapped-around price
+				break
 			}
 			price = anchor - diff
 		} else {
@@ -70,14 +68,14 @@ func (sim *MarketSimulator) placeLadder(symbol string, side engine.Side, anchor 
 		}
 		trades, err := sim.eng.ProcessOrder(order)
 		if err != nil {
-			log.Printf("simulator: failed to place ladder order %d for %s: %v", order.ID, symbol, err)
-		} else {
-			publishOrderEvents(sim.hub, symbol, trades, order.Type == engine.Limit && order.Amount > 0)
+			log.Printf("simulator: ladder order %d failed: %v", order.ID, err)
+			continue
 		}
+		publishOrderEvents(sim.hub, symbol, trades, order.Amount > 0)
 	}
 }
 
-// SeedSymbol pre-populates 10 bids and 10 asks around the symbol's reference mid price.
+// SeedSymbol places 10 bid and 10 ask levels around symbol's reference midpoint.
 func (sim *MarketSimulator) SeedSymbol(symbol string) {
 	mid, ok := referenceMid(symbol)
 	if !ok {
@@ -87,14 +85,14 @@ func (sim *MarketSimulator) SeedSymbol(symbol string) {
 	sim.placeLadder(symbol, engine.Sell, mid)
 }
 
-// SeedMarket pre-populates realistic bids and asks for all symbols.
+// SeedMarket initializes liquidity for all supported symbols.
 func (sim *MarketSimulator) SeedMarket() {
 	for _, sym := range supportedSymbols {
 		sim.SeedSymbol(sym)
 	}
 }
 
-// EnsureLiquidity re-seeds whichever side of the book is empty so the simulator never stalls.
+// EnsureLiquidity replenishes any empty book side so matching can continue.
 func (sim *MarketSimulator) EnsureLiquidity(symbol string) {
 	ob, ok := sim.eng.GetOrderBook(symbol)
 	if !ok {
@@ -107,8 +105,7 @@ func (sim *MarketSimulator) EnsureLiquidity(symbol string) {
 	case !hasAsk:
 		sim.placeLadder(symbol, engine.Sell, bid)
 	case !hasBid:
-		step := tickSize(symbol)
-		if ask <= step {
+		if ask <= tickSize(symbol) {
 			sim.SeedSymbol(symbol)
 		} else {
 			sim.placeLadder(symbol, engine.Buy, ask)
@@ -116,7 +113,7 @@ func (sim *MarketSimulator) EnsureLiquidity(symbol string) {
 	}
 }
 
-// Start begins periodic order placement. Calling it while running is a no-op.
+// Start starts the background simulation loop if not already active.
 func (sim *MarketSimulator) Start() {
 	sim.mu.Lock()
 	defer sim.mu.Unlock()
@@ -132,21 +129,26 @@ func (sim *MarketSimulator) startLocked() {
 	go sim.loop(stop, done)
 }
 
-// Stop halts the simulator and waits until its goroutine has fully exited.
-func (sim *MarketSimulator) Stop() {
+func (sim *MarketSimulator) stopAndWait() bool {
 	sim.mu.Lock()
 	if !sim.running {
 		sim.mu.Unlock()
-		return
+		return false
 	}
 	close(sim.stop)
 	done := sim.done
 	sim.running = false
 	sim.mu.Unlock()
 	<-done
+	return true
 }
 
-// Toggle toggles the simulator on or off and returns the new running state.
+// Stop halts the background simulator and waits for its goroutine to exit.
+func (sim *MarketSimulator) Stop() {
+	sim.stopAndWait()
+}
+
+// Toggle flips the simulator state between running and paused.
 func (sim *MarketSimulator) Toggle() bool {
 	sim.mu.Lock()
 	if sim.running {
@@ -162,26 +164,16 @@ func (sim *MarketSimulator) Toggle() bool {
 	return true
 }
 
+// IsRunning reports whether the background simulator loop is currently active.
 func (sim *MarketSimulator) IsRunning() bool {
 	sim.mu.Lock()
 	defer sim.mu.Unlock()
 	return sim.running
 }
 
-// ResetMarket halts the simulator, truncates the WAL, resets engine books and sequence,
-// clears hub trade history, re-seeds fresh liquidity from Order #1, and broadcasts a reset event.
+// ResetMarket pauses simulation, truncates the WAL, clears books/history, and re-seeds from order #1.
 func (sim *MarketSimulator) ResetMarket(wal *engine.WAL) error {
-	sim.mu.Lock()
-	wasRunning := sim.running
-	if sim.running {
-		close(sim.stop)
-		done := sim.done
-		sim.running = false
-		sim.mu.Unlock()
-		<-done
-	} else {
-		sim.mu.Unlock()
-	}
+	wasRunning := sim.stopAndWait()
 
 	if wal != nil {
 		if err := wal.Truncate(); err != nil {
@@ -192,10 +184,7 @@ func (sim *MarketSimulator) ResetMarket(wal *engine.WAL) error {
 	sim.eng.Reset()
 	sim.hub.ClearTrades()
 	sim.SeedMarket()
-
-	sim.hub.BroadcastJSON(map[string]interface{}{
-		"type": "market_reset",
-	})
+	sim.hub.BroadcastJSON(map[string]any{"type": "market_reset"})
 
 	if wasRunning {
 		sim.Start()
@@ -203,7 +192,6 @@ func (sim *MarketSimulator) ResetMarket(wal *engine.WAL) error {
 	return nil
 }
 
-// loop only ever reads its own stop channel (passed by value), never the sim.stop field.
 func (sim *MarketSimulator) loop(stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 	ticker := time.NewTicker(1200 * time.Millisecond)
@@ -238,24 +226,23 @@ func (sim *MarketSimulator) step() {
 	var orderType engine.OrderType
 	var price uint64
 
-	// 1. If spread is wider than 2 ticks, tighten it with a limit order inside the spread
-	if bestAsk > bestBid+2*step {
+	switch {
+	case bestAsk > bestBid+2*step:
+		// Narrow wide spreads with a limit quote inside the spread.
 		orderType = engine.Limit
 		if side == engine.Buy {
 			price = bestBid + step
 		} else {
 			price = bestAsk - step
 		}
-	} else if rand.Float32() < 0.45 {
-		// 2. 45% Taker orders: cross the spread to trigger an immediate FIFO match
+	case rand.Float32() < 0.45:
 		orderType = engine.Market
 		if side == engine.Buy {
 			price = bestAsk
 		} else {
 			price = bestBid
 		}
-	} else {
-		// 3. 55% Maker orders: replenish resting liquidity 0 to 2 ticks from the spread
+	default:
 		orderType = engine.Limit
 		offset := uint64(rand.Intn(3)) * step
 		if side == engine.Buy {

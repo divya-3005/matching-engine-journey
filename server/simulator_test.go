@@ -15,92 +15,66 @@ func setupTestSimulator(t *testing.T) (*MarketSimulator, *engine.Engine, *Hub, f
 	go hub.Run()
 
 	sim := NewMarketSimulator(eng, hub)
-
-	cleanup := func() {
+	return sim, eng, hub, func() {
 		sim.Stop()
 		hub.Stop()
 	}
-
-	return sim, eng, hub, cleanup
 }
 
-func TestSimulatorSeedSymbol(t *testing.T) {
+func TestSimulatorSeedSymbolAndMarket(t *testing.T) {
 	sim, eng, _, cleanup := setupTestSimulator(t)
 	defer cleanup()
 
-	eng.RegisterSymbol("AAPL")
-	eng.RegisterSymbol("TSLA")
-	eng.RegisterSymbol("BTC-USD")
-
-	// 1. Seed AAPL
-	sim.SeedSymbol("AAPL")
-
-	ob, exists := eng.GetOrderBook("AAPL")
-	if !exists {
-		t.Fatalf("expected AAPL order book to exist")
-	}
-
-	bids, asks := ob.GetSnapshot()
-	if len(bids) != 10 {
-		t.Errorf("expected 10 bids seeded for AAPL, got %d", len(bids))
-	}
-	if len(asks) != 10 {
-		t.Errorf("expected 10 asks seeded for AAPL, got %d", len(asks))
-	}
-
-	// 2. Unsupported symbol should be gracefully ignored
-	sim.SeedSymbol("XYZ_COIN")
-	if _, exists := eng.GetOrderBook("XYZ_COIN"); exists {
-		t.Errorf("expected XYZ_COIN to not be registered")
-	}
-}
-
-func TestSimulatorSeedMarket(t *testing.T) {
-	sim, eng, _, cleanup := setupTestSimulator(t)
-	defer cleanup()
-
-	for _, sym := range []string{"AAPL", "TSLA", "BTC-USD"} {
+	for _, sym := range supportedSymbols {
 		eng.RegisterSymbol(sym)
 	}
-
 	sim.SeedMarket()
 
-	for _, sym := range []string{"AAPL", "TSLA", "BTC-USD"} {
-		ob, exists := eng.GetOrderBook(sym)
-		if !exists {
-			t.Fatalf("expected order book for %s to exist", sym)
+	for _, sym := range supportedSymbols {
+		ob, ok := eng.GetOrderBook(sym)
+		if !ok {
+			t.Fatalf("missing book for %s", sym)
 		}
 		bids, asks := ob.GetSnapshot()
-		if len(bids) == 0 || len(asks) == 0 {
-			t.Errorf("expected seeded bids/asks for %s, got %d bids, %d asks", sym, len(bids), len(asks))
+		if len(bids) != 10 || len(asks) != 10 {
+			t.Fatalf("%s expected 10/10 seeded levels, got %d/%d", sym, len(bids), len(asks))
 		}
+	}
+
+	sim.SeedSymbol("UNKNOWN")
+	if _, exists := eng.GetOrderBook("UNKNOWN"); exists {
+		t.Fatal("unsupported symbol should not be registered")
 	}
 }
 
-func TestSimulatorStartStopToggle(t *testing.T) {
-	sim, _, _, cleanup := setupTestSimulator(t)
+func TestSimulatorStartStopAndRapidToggle(t *testing.T) {
+	sim, eng, _, cleanup := setupTestSimulator(t)
 	defer cleanup()
 
+	for _, sym := range supportedSymbols {
+		eng.RegisterSymbol(sym)
+	}
+	sim.SeedMarket()
+
 	if sim.IsRunning() {
-		t.Errorf("expected simulator to initially be stopped")
+		t.Fatal("expected simulator stopped initially")
 	}
-
-	// 1. Toggle ON
-	running := sim.Toggle()
-	if !running || !sim.IsRunning() {
-		t.Errorf("expected simulator to be running after toggle on")
+	if !sim.Toggle() || !sim.IsRunning() {
+		t.Fatal("expected simulator running after toggle")
 	}
-
-	// 2. Calling Start() while already running is idempotent
-	sim.Start()
+	sim.Start() // idempotent when already running
 	if !sim.IsRunning() {
-		t.Errorf("expected simulator to remain running after redundant Start()")
+		t.Fatal("expected simulator to remain running")
+	}
+	if sim.Toggle() || sim.IsRunning() {
+		t.Fatal("expected simulator stopped after second toggle")
 	}
 
-	// 3. Toggle OFF
-	running = sim.Toggle()
-	if running || sim.IsRunning() {
-		t.Errorf("expected simulator to be stopped after toggle off")
+	for i := 0; i < 20; i++ {
+		sim.Toggle()
+	}
+	if sim.IsRunning() {
+		t.Fatal("expected simulator stopped after even toggle count")
 	}
 }
 
@@ -108,55 +82,28 @@ func TestSimulatorLiveOrderExecution(t *testing.T) {
 	sim, eng, hub, cleanup := setupTestSimulator(t)
 	defer cleanup()
 
-	for _, sym := range []string{"AAPL", "TSLA", "BTC-USD"} {
-		eng.RegisterSymbol(sym)
-	}
-	sim.SeedMarket()
-
-	// Register a mock client to the hub to capture broadcast trades
-	client := &Client{
-		hub:  hub,
-		send: make(chan []byte, 100),
-	}
-	hub.register <- client
-	time.Sleep(10 * time.Millisecond)
-
-	// Start live simulation
-	sim.Start()
-
-	// Wait up to 10 seconds for at least one trade broadcast
-	receivedTrade := false
-	timeout := time.After(10 * time.Second)
-
-	for !receivedTrade {
-		select {
-		case msg := <-client.send:
-			var event map[string]interface{}
-			if err := json.Unmarshal(msg, &event); err == nil {
-				if event["type"] == "trades" {
-					receivedTrade = true
-				}
-			}
-		case <-timeout:
-			t.Fatalf("timed out waiting for simulator to generate and broadcast a trade")
-		}
-	}
-
-	sim.Stop()
-}
-
-func TestSimulatorRapidToggleIsRaceFree(t *testing.T) {
-	sim, eng, _, cleanup := setupTestSimulator(t)
-	defer cleanup()
 	for _, sym := range supportedSymbols {
 		eng.RegisterSymbol(sym)
 	}
 	sim.SeedMarket()
-	for i := 0; i < 20; i++ {
-		sim.Toggle()
-	}
-	if sim.IsRunning() {
-		t.Fatal("expected simulator stopped after an even number of toggles")
+
+	client := &Client{hub: hub, send: make(chan []byte, 100)}
+	hub.register <- client
+	time.Sleep(10 * time.Millisecond)
+
+	sim.Start()
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case msg := <-client.send:
+			var event map[string]any
+			if err := json.Unmarshal(msg, &event); err == nil && event["type"] == "trades" {
+				sim.Stop()
+				return
+			}
+		case <-timeout:
+			t.Fatal("timed out waiting for simulated trade broadcast")
+		}
 	}
 }
 
@@ -164,17 +111,14 @@ func TestSimulatorRefillsEmptySide(t *testing.T) {
 	sim, eng, _, cleanup := setupTestSimulator(t)
 	defer cleanup()
 	eng.RegisterSymbol("AAPL")
-	sim.placeLadder("AAPL", engine.Buy, 15000) // bids only, asks empty
+	sim.placeLadder("AAPL", engine.Buy, 15000)
 
 	sim.EnsureLiquidity("AAPL")
 
 	ob, _ := eng.GetOrderBook("AAPL")
 	bid, hasBid, ask, hasAsk := ob.TopOfBook()
-	if !hasBid || !hasAsk {
-		t.Fatalf("expected both sides after EnsureLiquidity (bid=%v ask=%v)", hasBid, hasAsk)
-	}
-	if ask <= bid {
-		t.Fatalf("refilled asks must not cross the book: bid=%d ask=%d", bid, ask)
+	if !hasBid || !hasAsk || ask <= bid {
+		t.Fatalf("unexpected top of book after refill: hasBid=%v (%d) hasAsk=%v (%d)", hasBid, bid, hasAsk, ask)
 	}
 }
 
@@ -184,45 +128,19 @@ func TestSimulatorNarrowsWideSpread(t *testing.T) {
 	eng.RegisterSymbol("AAPL")
 
 	ob, _ := eng.GetOrderBook("AAPL")
-	// Seed a very wide spread: bid at 14000, ask at 16000 (spread = 2000, step = 10)
-	ob.ProcessOrder(&engine.Order{
-		ID:        1,
-		Symbol:    "AAPL",
-		Side:      engine.Buy,
-		Type:      engine.Limit,
-		Price:     14000,
-		Amount:    10,
-		Timestamp: time.Now().UnixMilli(),
-	})
-	ob.ProcessOrder(&engine.Order{
-		ID:        2,
-		Symbol:    "AAPL",
-		Side:      engine.Sell,
-		Type:      engine.Limit,
-		Price:     16000,
-		Amount:    10,
-		Timestamp: time.Now().UnixMilli(),
-	})
+	_, _ = ob.ProcessOrder(&engine.Order{ID: 1, Symbol: "AAPL", Side: engine.Buy, Type: engine.Limit, Price: 14000, Amount: 10})
+	_, _ = ob.ProcessOrder(&engine.Order{ID: 2, Symbol: "AAPL", Side: engine.Sell, Type: engine.Limit, Price: 16000, Amount: 10})
 	eng.SetMinOrderID(2)
 
-	// Execute several simulation steps
 	for i := 0; i < 20; i++ {
 		sim.step()
 	}
 
 	bid, hasBid, ask, hasAsk := ob.TopOfBook()
 	if !hasBid || !hasAsk {
-		t.Fatalf("expected both bid and ask to exist")
+		t.Fatal("expected both sides present")
 	}
-	// Spread should have tightened within the 14000-16000 corridor without widening further
-	if bid < 14000 {
-		t.Fatalf("best bid widened beyond initial 14000: %d", bid)
-	}
-	if ask > 16000 {
-		t.Fatalf("best ask widened beyond initial 16000: %d", ask)
-	}
-	spread := ask - bid
-	if spread >= 2000 {
-		t.Fatalf("expected spread to narrow from 2000, got spread=%d (bid=%d, ask=%d)", spread, bid, ask)
+	if bid < 14000 || ask > 16000 || ask-bid >= 2000 {
+		t.Fatalf("expected narrowed spread within [14000,16000], got bid=%d ask=%d", bid, ask)
 	}
 }

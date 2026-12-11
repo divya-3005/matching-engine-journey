@@ -35,7 +35,7 @@ vet:
 	cd server && go vet ./...
 
 clean:
-	rm -rf server/bin server/wal.log wal.log server/*.pprof
+	rm -rf server/bin server/wal.log wal.log server/*.pprof server/*.test
 
 reset:
 	@curl -s -f -X POST http://localhost:8081/simulator/reset 2>/dev/null || curl -s -f -X POST http://localhost:8080/simulator/reset 2>/dev/null || (echo "Error: Server is not running on port 8080 or 8081. Start the server with 'make run' first." && exit 1)

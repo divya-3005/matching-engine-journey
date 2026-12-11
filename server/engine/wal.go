@@ -13,14 +13,9 @@ import (
 	"sync"
 )
 
-// WAL manages append-only Write-Ahead Logging with synchronous fsync persistence.
-// Order placements and cancellations are committed to disk before in-memory state mutation.
-// On startup, Recover() replays all valid records to deterministically reconstruct state,
-// pruning unacknowledged or torn trailing records from unexpected termination.
-
-// WALEntry represents a single logged event in the Write-Ahead Log.
+// WALEntry represents a single place or cancel record in the write-ahead log.
 type WALEntry struct {
-	Action  string `json:"action"` // "PLACE" or "CANCEL"
+	Action  string `json:"action"`
 	Order   *Order `json:"order,omitempty"`
 	OrderID uint64 `json:"order_id,omitempty"`
 	Symbol  string `json:"symbol,omitempty"`
@@ -57,15 +52,15 @@ func (e *WALEntry) validate() error {
 	return nil
 }
 
-// WAL manages the append-only log file on disk.
+// WAL provides synchronous fsync-backed write-ahead logging with fail-closed rollback.
 type WAL struct {
 	mu     sync.Mutex
 	file   *os.File
-	size   int64 // length of the known-good prefix of the file
-	broken error // once set, the log can no longer be trusted and every append fails
+	size   int64
+	broken error
 }
 
-// OpenWAL opens or creates the WAL log file, ensuring parent directories exist.
+// OpenWAL opens or creates a WAL file along with any missing parent directories.
 func OpenWAL(path string) (*WAL, error) {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -81,7 +76,6 @@ func OpenWAL(path string) (*WAL, error) {
 		file.Close()
 		return nil, err
 	}
-	// Seek to end so subsequent writes append rather than overwrite.
 	if _, err := file.Seek(0, io.SeekEnd); err != nil {
 		file.Close()
 		return nil, err
@@ -89,20 +83,16 @@ func OpenWAL(path string) (*WAL, error) {
 	return &WAL{file: file, size: info.Size()}, nil
 }
 
-// LogPlace durably records an order placement (write + fsync).
+// LogPlace writes and fsyncs an order placement entry before in-memory mutation.
 func (w *WAL) LogPlace(order *Order) error {
 	return w.append(WALEntry{Action: "PLACE", Order: order})
 }
 
-// LogCancel durably records an order cancellation (write + fsync).
+// LogCancel writes and fsyncs a cancellation entry before in-memory mutation.
 func (w *WAL) LogCancel(symbol string, orderID uint64) error {
 	return w.append(WALEntry{Action: "CANCEL", Symbol: symbol, OrderID: orderID})
 }
 
-// append writes one entry and fsyncs it while holding the WAL lock, so no other
-// entry can interleave. The entry is durable only if this returns nil. On failure
-// the file is rolled back to its previous length so no partial or unacknowledged
-// record is left behind.
 func (w *WAL) append(entry WALEntry) error {
 	data, err := json.Marshal(entry)
 	if err != nil {
@@ -126,9 +116,8 @@ func (w *WAL) append(entry WALEntry) error {
 	}
 
 	if err := w.file.Sync(); err != nil {
-		// After a failed fsync the on-disk state is unknown (the kernel may already have
-		// dropped the dirty pages). Roll back best-effort and stop accepting writes; the
-		// process must restart and recover from what is actually on disk.
+		// After a failed fsync the on-disk state is uncertain; fail closed so the
+		// server stops mutating in-memory state ahead of what is actually durable.
 		_ = w.rollback(start)
 		w.broken = fmt.Errorf("fsync failed: %w", err)
 		return fmt.Errorf("%w: fsync: %w", ErrWAL, err)
@@ -138,19 +127,23 @@ func (w *WAL) append(entry WALEntry) error {
 	return nil
 }
 
-// Truncate clears the log file back to 0 bytes and seeks to start.
+// Truncate clears the WAL file and resets the log state cleanly.
 func (w *WAL) Truncate() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.broken = nil
-	w.size = 0
+
 	if err := w.file.Truncate(0); err != nil {
 		return err
 	}
 	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	return w.file.Sync()
+	if err := w.file.Sync(); err != nil {
+		return err
+	}
+	w.size = 0
+	w.broken = nil
+	return nil
 }
 
 func (w *WAL) rollback(offset int64) error {
@@ -163,32 +156,25 @@ func (w *WAL) rollback(offset int64) error {
 	return w.file.Sync()
 }
 
-// Recover replays the log into eng.
-//   - An incomplete final record (no trailing newline) was never fsynced or acknowledged: it is dropped.
-//   - A corrupt final record is dropped.
-//   - A corrupt record with more data after it is NOT truncated: Recover returns an error,
-//     because truncating would destroy acknowledged records. The caller must refuse to start.
-func (w *WAL) Recover(eng *Engine) (uint64, error) {
+func (w *WAL) loadAndRepair() ([]WALEntry, error) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 
 	if _, err := w.file.Seek(0, io.SeekStart); err != nil {
-		w.mu.Unlock()
-		return 0, err
+		return nil, err
 	}
 
 	reader := bufio.NewReader(w.file)
 	var validOffset int64
-	var maxOrderID uint64
 	var entries []WALEntry
 
 	for {
 		line, readErr := reader.ReadBytes('\n')
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			w.mu.Unlock()
-			return maxOrderID, fmt.Errorf("WAL read error at offset %d: %w", validOffset, readErr)
+			return nil, fmt.Errorf("WAL read error at offset %d: %w", validOffset, readErr)
 		}
 		if len(line) == 0 {
-			break // clean end of file
+			break
 		}
 		if line[len(line)-1] != '\n' {
 			log.Printf("WAL recovery: dropping incomplete final record at offset %d (%d bytes)", validOffset, len(line))
@@ -205,12 +191,10 @@ func (w *WAL) Recover(eng *Engine) (uint64, error) {
 			if err != nil {
 				remaining, peekErr := io.ReadAll(reader)
 				if peekErr != nil {
-					w.mu.Unlock()
-					return maxOrderID, fmt.Errorf("WAL read error at offset %d while verifying tail corruption: %w", validOffset, peekErr)
+					return nil, fmt.Errorf("WAL read error at offset %d while verifying tail corruption: %w", validOffset, peekErr)
 				}
 				if len(bytes.TrimSpace(remaining)) > 0 {
-					w.mu.Unlock()
-					return maxOrderID, fmt.Errorf("WAL corrupt at offset %d with more records after it; refusing to truncate acknowledged data: %w", validOffset, err)
+					return nil, fmt.Errorf("WAL corrupt at offset %d with more records after it; refusing to truncate acknowledged data: %w", validOffset, err)
 				}
 				log.Printf("WAL recovery: dropping corrupt final record at offset %d: %v", validOffset, err)
 				break
@@ -221,22 +205,28 @@ func (w *WAL) Recover(eng *Engine) (uint64, error) {
 	}
 
 	if err := w.file.Truncate(validOffset); err != nil {
-		w.mu.Unlock()
-		return maxOrderID, fmt.Errorf("failed to truncate WAL tail: %w", err)
+		return nil, fmt.Errorf("failed to truncate WAL tail: %w", err)
 	}
 	if err := w.file.Sync(); err != nil {
-		w.mu.Unlock()
-		return maxOrderID, fmt.Errorf("failed to sync WAL after truncation: %w", err)
+		return nil, fmt.Errorf("failed to sync WAL after truncation: %w", err)
 	}
 	if _, err := w.file.Seek(validOffset, io.SeekStart); err != nil {
-		w.mu.Unlock()
-		return maxOrderID, fmt.Errorf("failed to seek to WAL tail: %w", err)
+		return nil, fmt.Errorf("failed to seek to WAL tail: %w", err)
 	}
 	w.size = validOffset
-	w.mu.Unlock()
+	return entries, nil
+}
 
-	// Replay entries into eng outside w.mu.
-	// This avoids any lock-order inversion between w.mu and engine book mutexes.
+// Recover replays all valid WAL entries into eng and prunes an incomplete trailing record.
+// Mid-file corruption returns an error instead of truncating acknowledged history.
+func (w *WAL) Recover(eng *Engine) (uint64, error) {
+	entries, err := w.loadAndRepair()
+	if err != nil {
+		return 0, err
+	}
+
+	var maxOrderID uint64
+	// Replay outside w.mu to avoid lock-order inversion with order book mutexes.
 	for _, entry := range entries {
 		switch entry.Action {
 		case "PLACE":
@@ -261,7 +251,7 @@ func (w *WAL) Recover(eng *Engine) (uint64, error) {
 	return maxOrderID, nil
 }
 
-// Close closes the WAL file.
+// Close closes the underlying WAL file.
 func (w *WAL) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

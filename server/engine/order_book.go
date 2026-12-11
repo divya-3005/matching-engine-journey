@@ -7,33 +7,39 @@ import (
 	"time"
 )
 
-// PriceLevelSummary provides an immutable snapshot of volume at a price level
+const maxSeenOrders = 200_000
+
+// PriceLevelSummary describes resting liquidity at a single price point.
 type PriceLevelSummary struct {
 	Price  uint64 `json:"price"`
 	Volume uint64 `json:"volume"`
 }
 
-// maxSeenOrders bounds the sliding window deduplication set to prevent linear memory leaks.
-const maxSeenOrders = 200_000
-
-// OrderBook manages all bids, asks, and order lookups for a single symbol.
-// It is protected by an internal RWMutex to ensure thread-safe concurrent access.
-type OrderBook struct {
-	mu     sync.RWMutex
-	Symbol string
-
-	// Sorted price levels
-	Bids []*PriceLevel // Sorted descending: highest price first
-	Asks []*PriceLevel // Sorted ascending: lowest price first
-
-	// Quick lookups
-	Orders     map[uint64]*Order   // OrderID -> *Order for O(1) cancellations
-	seenOrders map[uint64]struct{} // Deduplication set bounded by maxSeenOrders
-	seenQueue  []uint64            // Sliding window FIFO queue for O(1) eviction
-	wal        *WAL                // Optional Write-Ahead Log for crash resilience
+// OpenOrderSummary describes a resting order snapshot.
+type OpenOrderSummary struct {
+	ID        uint64    `json:"id"`
+	Symbol    string    `json:"symbol"`
+	Side      Side      `json:"side"`
+	Type      OrderType `json:"type"`
+	Price     uint64    `json:"price"`
+	Amount    uint64    `json:"amount"`
+	Timestamp int64     `json:"timestamp"`
 }
 
-// NewOrderBook initializes an empty OrderBook for a symbol
+// OrderBook maintains bids, asks, and order lookup indexes for one symbol.
+type OrderBook struct {
+	mu         sync.RWMutex
+	Symbol     string
+	Bids       []*PriceLevel // Descending by price
+	Asks       []*PriceLevel // Ascending by price
+	Orders     map[uint64]*Order
+	seenOrders map[uint64]struct{}
+	seenRing   []uint64
+	seenHead   int
+	wal        *WAL
+}
+
+// NewOrderBook creates an empty OrderBook for symbol.
 func NewOrderBook(symbol string) *OrderBook {
 	return &OrderBook{
 		Symbol:     symbol,
@@ -41,245 +47,18 @@ func NewOrderBook(symbol string) *OrderBook {
 		Asks:       make([]*PriceLevel, 0),
 		Orders:     make(map[uint64]*Order),
 		seenOrders: make(map[uint64]struct{}),
-		seenQueue:  make([]uint64, 0, 1024),
+		seenRing:   make([]uint64, 0, 1024),
 	}
 }
 
-// recordSeen tracks an order ID while evicting the oldest ID when maxSeenOrders is exceeded.
-func (ob *OrderBook) recordSeen(id uint64) {
-	if len(ob.seenOrders) >= maxSeenOrders && len(ob.seenQueue) > 0 {
-		oldest := ob.seenQueue[0]
-		ob.seenQueue = ob.seenQueue[1:]
-		delete(ob.seenOrders, oldest)
-	}
-	ob.seenOrders[id] = struct{}{}
-	ob.seenQueue = append(ob.seenQueue, id)
-}
-
-// SetWAL configures Write-Ahead Logging on this OrderBook.
+// SetWAL configures optional WAL persistence for this book.
 func (ob *OrderBook) SetWAL(wal *WAL) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	ob.wal = wal
 }
 
-// getOrCreateBidLevel finds an existing Bid level or inserts a new one in descending order using binary search lookup (O(log P)) and slice insertion shift (O(P))
-func (ob *OrderBook) getOrCreateBidLevel(price uint64) *PriceLevel {
-	// Bids are sorted descending: level.Price <= price
-	idx := sort.Search(len(ob.Bids), func(i int) bool {
-		return ob.Bids[i].Price <= price
-	})
-
-	if idx < len(ob.Bids) && ob.Bids[idx].Price == price {
-		return ob.Bids[idx]
-	}
-
-	newLevel := NewPriceLevel(price)
-	ob.Bids = append(ob.Bids, nil)
-	copy(ob.Bids[idx+1:], ob.Bids[idx:])
-	ob.Bids[idx] = newLevel
-	return newLevel
-}
-
-// getOrCreateAskLevel finds an existing Ask level or inserts a new one in ascending order using binary search lookup (O(log P)) and slice insertion shift (O(P))
-func (ob *OrderBook) getOrCreateAskLevel(price uint64) *PriceLevel {
-	// Asks are sorted ascending: level.Price >= price
-	idx := sort.Search(len(ob.Asks), func(i int) bool {
-		return ob.Asks[i].Price >= price
-	})
-
-	if idx < len(ob.Asks) && ob.Asks[idx].Price == price {
-		return ob.Asks[idx]
-	}
-
-	newLevel := NewPriceLevel(price)
-	ob.Asks = append(ob.Asks, nil)
-	copy(ob.Asks[idx+1:], ob.Asks[idx:])
-	ob.Asks[idx] = newLevel
-	return newLevel
-}
-
-// matchBuyOrder matches an incoming Buy order against resting Asks (sells)
-func (ob *OrderBook) matchBuyOrder(order *Order) []*Trade {
-	trades := make([]*Trade, 0)
-
-	for len(ob.Asks) > 0 && order.Amount > 0 {
-		bestAsk := ob.Asks[0]
-
-		// If buyer's price is lower than the cheapest seller, no match
-		if order.Type == Limit && order.Price < bestAsk.Price {
-			break
-		}
-
-		// Match with orders at this price level in FIFO order
-		currMaker := bestAsk.Head
-		for currMaker != nil && order.Amount > 0 {
-			nextMaker := currMaker.Next
-
-			// Self-Trade Prevention (STP - Cancel Taker): Prevent wash trading if non-zero trader IDs match.
-			if order.TraderID != 0 && currMaker.TraderID != 0 && order.TraderID == currMaker.TraderID {
-				order.Amount = 0
-				break
-			}
-
-			// Calculate how much can trade
-			tradeAmount := order.Amount
-			if currMaker.Amount < tradeAmount {
-				tradeAmount = currMaker.Amount
-			}
-
-			// Deduct traded amount
-			order.Amount -= tradeAmount
-			currMaker.Amount -= tradeAmount
-			if bestAsk.TotalVolume >= tradeAmount {
-				bestAsk.TotalVolume -= tradeAmount
-			} else {
-				bestAsk.TotalVolume = 0
-			}
-
-			trades = append(trades, &Trade{
-				Symbol:       ob.Symbol,
-				MakerOrderID: currMaker.ID,
-				TakerOrderID: order.ID,
-				Side:         order.Side, // taker is buying
-				Amount:       tradeAmount,
-				Price:        currMaker.Price,
-				Timestamp:    time.Now().UnixMilli(),
-			})
-
-			// If maker order is completely filled, remove it
-			if currMaker.Amount == 0 {
-				bestAsk.RemoveOrder(currMaker)
-				delete(ob.Orders, currMaker.ID)
-			}
-
-			currMaker = nextMaker
-		}
-
-		// If this price level has no more orders, remove it from Asks without memory leak or capacity loss
-		if bestAsk.IsEmpty() {
-			copy(ob.Asks, ob.Asks[1:])
-			ob.Asks[len(ob.Asks)-1] = nil // Avoid pointer retention in backing array
-			ob.Asks = ob.Asks[:len(ob.Asks)-1]
-		}
-	}
-
-	// If the buy order is not completely filled, add remainder to Bids
-	if order.Type == Limit && order.Amount > 0 {
-		level := ob.getOrCreateBidLevel(order.Price)
-		level.AddOrder(order)
-		ob.Orders[order.ID] = order
-	}
-
-	return trades
-}
-
-// matchSellOrder matches an incoming Sell order against resting Bids (buys)
-func (ob *OrderBook) matchSellOrder(order *Order) []*Trade {
-	trades := make([]*Trade, 0)
-
-	for len(ob.Bids) > 0 && order.Amount > 0 {
-		bestBid := ob.Bids[0]
-
-		// If seller's price is higher than the best buyer offers, no match
-		if order.Type == Limit && order.Price > bestBid.Price {
-			break
-		}
-
-		// Match with orders at this price level in FIFO order
-		currMaker := bestBid.Head
-		for currMaker != nil && order.Amount > 0 {
-			nextMaker := currMaker.Next
-
-			// Self-Trade Prevention (STP - Cancel Taker): Prevent wash trading if non-zero trader IDs match.
-			if order.TraderID != 0 && currMaker.TraderID != 0 && order.TraderID == currMaker.TraderID {
-				order.Amount = 0
-				break
-			}
-
-			tradeAmount := order.Amount
-			if currMaker.Amount < tradeAmount {
-				tradeAmount = currMaker.Amount
-			}
-
-			order.Amount -= tradeAmount
-			currMaker.Amount -= tradeAmount
-			if bestBid.TotalVolume >= tradeAmount {
-				bestBid.TotalVolume -= tradeAmount
-			} else {
-				bestBid.TotalVolume = 0
-			}
-
-			trades = append(trades, &Trade{
-				Symbol:       ob.Symbol,
-				MakerOrderID: currMaker.ID,
-				TakerOrderID: order.ID,
-				Side:         order.Side,
-				Amount:       tradeAmount,
-				Price:        currMaker.Price,
-				Timestamp:    time.Now().UnixMilli(),
-			})
-
-			if currMaker.Amount == 0 {
-				bestBid.RemoveOrder(currMaker)
-				delete(ob.Orders, currMaker.ID)
-			}
-
-			currMaker = nextMaker
-		}
-
-		// If this price level has no more orders, remove it from Bids without memory leak or capacity loss
-		if bestBid.IsEmpty() {
-			copy(ob.Bids, ob.Bids[1:])
-			ob.Bids[len(ob.Bids)-1] = nil // Avoid pointer retention in backing array
-			ob.Bids = ob.Bids[:len(ob.Bids)-1]
-		}
-	}
-
-	// If the sell order is not completely filled, add remainder to Asks
-	if order.Type == Limit && order.Amount > 0 {
-		level := ob.getOrCreateAskLevel(order.Price)
-		level.AddOrder(order)
-		ob.Orders[order.ID] = order
-	}
-
-	return trades
-}
-
-// validate checks admission rules. Caller must hold ob.mu.
-func (ob *OrderBook) validate(order *Order) error {
-	if order == nil {
-		return fmt.Errorf("%w: order cannot be nil", ErrInvalidOrder)
-	}
-	if order.ID == 0 {
-		return fmt.Errorf("%w: order ID must be positive", ErrInvalidOrder)
-	}
-	if order.Symbol != ob.Symbol {
-		return fmt.Errorf("%w: symbol %q does not match order book %q", ErrInvalidOrder, order.Symbol, ob.Symbol)
-	}
-	if _, exists := ob.seenOrders[order.ID]; exists {
-		return fmt.Errorf("%w: %d", ErrDuplicateOrderID, order.ID)
-	}
-	if _, exists := ob.Orders[order.ID]; exists {
-		return fmt.Errorf("%w: %d", ErrDuplicateOrderID, order.ID)
-	}
-	if order.Side != Buy && order.Side != Sell {
-		return fmt.Errorf("%w: invalid side %d (must be 0 for Buy or 1 for Sell)", ErrInvalidOrder, order.Side)
-	}
-	if order.Type != Limit && order.Type != Market {
-		return fmt.Errorf("%w: invalid type %d (must be 0 for Limit or 1 for Market)", ErrInvalidOrder, order.Type)
-	}
-	if order.Amount == 0 || order.Amount > MaxOrderAmount {
-		return fmt.Errorf("%w: amount must be between 1 and %d", ErrInvalidOrder, MaxOrderAmount)
-	}
-	if order.Type == Limit && (order.Price == 0 || order.Price > MaxOrderPrice) {
-		return fmt.Errorf("%w: limit price must be between 1 and %d", ErrInvalidOrder, MaxOrderPrice)
-	}
-	return nil
-}
-
-// ProcessOrder validates and matches an order against resting liquidity in Price-Time (FIFO) priority.
-// Thread-safe: acquires ob.mu.
+// ProcessOrder validates, logs, and matches an incoming order using Price-Time priority.
 func (ob *OrderBook) ProcessOrder(order *Order) ([]*Trade, error) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
@@ -287,24 +66,17 @@ func (ob *OrderBook) ProcessOrder(order *Order) ([]*Trade, error) {
 	if err := ob.validate(order); err != nil {
 		return nil, err
 	}
-
-	ob.recordSeen(order.ID)
-
 	if ob.wal != nil {
 		if err := ob.wal.LogPlace(order); err != nil {
-			delete(ob.seenOrders, order.ID)
 			return nil, err
 		}
 	}
+	ob.recordSeen(order.ID)
 
-	if order.Side == Buy {
-		return ob.matchBuyOrder(order), nil
-	}
-	return ob.matchSellOrder(order), nil
+	return ob.match(order), nil
 }
 
-// CancelOrder removes an active resting order from the book by its ID.
-// Runs in O(log P) time to find the price level and O(1) to unlink the order.
+// CancelOrder removes a resting order by ID in O(log P) level lookup + O(1) unlink.
 func (ob *OrderBook) CancelOrder(orderID uint64) error {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
@@ -313,53 +85,24 @@ func (ob *OrderBook) CancelOrder(orderID uint64) error {
 	if !exists {
 		return fmt.Errorf("%w: %d", ErrOrderNotFound, orderID)
 	}
-
 	if ob.wal != nil {
 		if err := ob.wal.LogCancel(ob.Symbol, orderID); err != nil {
 			return err
 		}
 	}
 
-	var level *PriceLevel
-	var levelIdx int
-	var isBuy bool
-	if order.Side == Buy {
-		isBuy = true
-		levelIdx = sort.Search(len(ob.Bids), func(i int) bool {
-			return ob.Bids[i].Price <= order.Price
-		})
-		if levelIdx < len(ob.Bids) && ob.Bids[levelIdx].Price == order.Price {
-			level = ob.Bids[levelIdx]
-		}
-	} else {
-		levelIdx = sort.Search(len(ob.Asks), func(i int) bool {
-			return ob.Asks[i].Price >= order.Price
-		})
-		if levelIdx < len(ob.Asks) && ob.Asks[levelIdx].Price == order.Price {
-			level = ob.Asks[levelIdx]
-		}
-	}
-
-	if level != nil {
+	if levels, idx, found := ob.findLevel(order.Side, order.Price); found {
+		level := (*levels)[idx]
 		level.RemoveOrder(order)
 		if level.IsEmpty() {
-			if isBuy {
-				copy(ob.Bids[levelIdx:], ob.Bids[levelIdx+1:])
-				ob.Bids[len(ob.Bids)-1] = nil
-				ob.Bids = ob.Bids[:len(ob.Bids)-1]
-			} else {
-				copy(ob.Asks[levelIdx:], ob.Asks[levelIdx+1:])
-				ob.Asks[len(ob.Asks)-1] = nil
-				ob.Asks = ob.Asks[:len(ob.Asks)-1]
-			}
+			removeLevelAt(levels, idx)
 		}
 	}
-
 	delete(ob.Orders, orderID)
 	return nil
 }
 
-// TopOfBook returns the best bid and best ask independently.
+// TopOfBook returns the current best bid and ask prices.
 func (ob *OrderBook) TopOfBook() (bid uint64, hasBid bool, ask uint64, hasAsk bool) {
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
@@ -372,7 +115,7 @@ func (ob *OrderBook) TopOfBook() (bid uint64, hasBid bool, ask uint64, hasAsk bo
 	return
 }
 
-// GetSnapshot returns a thread-safe copy of bids and asks for L2 market data
+// GetSnapshot returns a point-in-time L2 summary of resting bid and ask levels.
 func (ob *OrderBook) GetSnapshot() ([]PriceLevelSummary, []PriceLevelSummary) {
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
@@ -381,27 +124,14 @@ func (ob *OrderBook) GetSnapshot() ([]PriceLevelSummary, []PriceLevelSummary) {
 	for i, b := range ob.Bids {
 		bids[i] = PriceLevelSummary{Price: b.Price, Volume: b.TotalVolume}
 	}
-
 	asks := make([]PriceLevelSummary, len(ob.Asks))
 	for i, a := range ob.Asks {
 		asks[i] = PriceLevelSummary{Price: a.Price, Volume: a.TotalVolume}
 	}
-
 	return bids, asks
 }
 
-// OpenOrderSummary provides an immutable summary of a resting order
-type OpenOrderSummary struct {
-	ID        uint64    `json:"id"`
-	Symbol    string    `json:"symbol"`
-	Side      Side      `json:"side"`
-	Type      OrderType `json:"type"`
-	Price     uint64    `json:"price"`
-	Amount    uint64    `json:"amount"`
-	Timestamp int64     `json:"timestamp"`
-}
-
-// GetOpenOrders returns a thread-safe snapshot of all resting orders in the book
+// GetOpenOrders returns a snapshot of all resting orders on the book.
 func (ob *OrderBook) GetOpenOrders() []OpenOrderSummary {
 	ob.mu.RLock()
 	defer ob.mu.RUnlock()
@@ -419,4 +149,147 @@ func (ob *OrderBook) GetOpenOrders() []OpenOrderSummary {
 		})
 	}
 	return orders
+}
+
+func (ob *OrderBook) validate(order *Order) error {
+	if order == nil {
+		return fmt.Errorf("%w: order cannot be nil", ErrInvalidOrder)
+	}
+	if order.ID == 0 {
+		return fmt.Errorf("%w: order ID must be positive", ErrInvalidOrder)
+	}
+	if order.Symbol != ob.Symbol {
+		return fmt.Errorf("%w: symbol %q does not match order book %q", ErrInvalidOrder, order.Symbol, ob.Symbol)
+	}
+	if _, seen := ob.seenOrders[order.ID]; seen {
+		return fmt.Errorf("%w: %d", ErrDuplicateOrderID, order.ID)
+	}
+	if _, active := ob.Orders[order.ID]; active {
+		return fmt.Errorf("%w: %d", ErrDuplicateOrderID, order.ID)
+	}
+	if order.Side != Buy && order.Side != Sell {
+		return fmt.Errorf("%w: invalid side %d (must be 0 for Buy or 1 for Sell)", ErrInvalidOrder, order.Side)
+	}
+	if order.Type != Limit && order.Type != Market {
+		return fmt.Errorf("%w: invalid type %d (must be 0 for Limit or 1 for Market)", ErrInvalidOrder, order.Type)
+	}
+	if order.Amount == 0 || order.Amount > MaxOrderAmount {
+		return fmt.Errorf("%w: amount must be between 1 and %d", ErrInvalidOrder, MaxOrderAmount)
+	}
+	if order.Type == Limit && (order.Price == 0 || order.Price > MaxOrderPrice) {
+		return fmt.Errorf("%w: limit price must be between 1 and %d", ErrInvalidOrder, MaxOrderPrice)
+	}
+	return nil
+}
+
+func (ob *OrderBook) recordSeen(id uint64) {
+	if len(ob.seenRing) < maxSeenOrders {
+		ob.seenRing = append(ob.seenRing, id)
+	} else {
+		delete(ob.seenOrders, ob.seenRing[ob.seenHead])
+		ob.seenRing[ob.seenHead] = id
+		ob.seenHead = (ob.seenHead + 1) % maxSeenOrders
+	}
+	ob.seenOrders[id] = struct{}{}
+}
+
+func (ob *OrderBook) findLevel(side Side, price uint64) (*[]*PriceLevel, int, bool) {
+	levels := &ob.Bids
+	if side == Sell {
+		levels = &ob.Asks
+	}
+	idx := sort.Search(len(*levels), func(i int) bool {
+		if side == Buy {
+			return (*levels)[i].Price <= price
+		}
+		return (*levels)[i].Price >= price
+	})
+	return levels, idx, idx < len(*levels) && (*levels)[idx].Price == price
+}
+
+func (ob *OrderBook) getOrCreateLevel(side Side, price uint64) *PriceLevel {
+	levels, idx, found := ob.findLevel(side, price)
+	if found {
+		return (*levels)[idx]
+	}
+	level := NewPriceLevel(price)
+	*levels = append(*levels, nil)
+	copy((*levels)[idx+1:], (*levels)[idx:])
+	(*levels)[idx] = level
+	return level
+}
+
+func removeLevelAt(levels *[]*PriceLevel, idx int) {
+	copy((*levels)[idx:], (*levels)[idx+1:])
+	(*levels)[len(*levels)-1] = nil // Avoid retaining popped PriceLevel pointers
+	*levels = (*levels)[:len(*levels)-1]
+}
+
+func (ob *OrderBook) match(order *Order) []*Trade {
+	isBuy := order.Side == Buy
+	counter := &ob.Asks
+	if !isBuy {
+		counter = &ob.Bids
+	}
+
+	var trades []*Trade
+	var now int64
+
+	for len(*counter) > 0 && order.Amount > 0 {
+		best := (*counter)[0]
+		if order.Type == Limit {
+			if (isBuy && order.Price < best.Price) || (!isBuy && order.Price > best.Price) {
+				break
+			}
+		}
+
+		for maker := best.Head; maker != nil && order.Amount > 0; {
+			next := maker.Next
+			// Self-trade prevention (Cancel-Taker) when both orders carry the same non-zero TraderID.
+			if order.TraderID != 0 && maker.TraderID == order.TraderID {
+				order.Amount = 0
+				break
+			}
+
+			qty := min(order.Amount, maker.Amount)
+			order.Amount -= qty
+			maker.Amount -= qty
+			if best.TotalVolume >= qty {
+				best.TotalVolume -= qty
+			} else {
+				best.TotalVolume = 0
+			}
+
+			if now == 0 {
+				now = time.Now().UnixMilli()
+			}
+			trades = append(trades, &Trade{
+				Symbol:       ob.Symbol,
+				MakerOrderID: maker.ID,
+				TakerOrderID: order.ID,
+				Side:         order.Side,
+				Amount:       qty,
+				Price:        maker.Price,
+				Timestamp:    now,
+			})
+
+			if maker.Amount == 0 {
+				best.RemoveOrder(maker)
+				delete(ob.Orders, maker.ID)
+			}
+			maker = next
+		}
+
+		if best.IsEmpty() {
+			removeLevelAt(counter, 0)
+		}
+	}
+
+	if order.Type == Limit && order.Amount > 0 {
+		level := ob.getOrCreateLevel(order.Side, order.Price)
+		level.AddOrder(order)
+		ob.Orders[order.ID] = order
+	}
+
+	return trades
 }
