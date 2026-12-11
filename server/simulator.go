@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/divya-3005/OME/server/engine"
+	"github.com/divya-3005/matching-engine-journey/server/engine"
 )
 
 // MarketSimulator seeds initial book depth and submits periodic maker/taker orders.
@@ -92,6 +92,14 @@ func (sim *MarketSimulator) SeedMarket() {
 	}
 }
 
+// EnsureMarketLiquidity seeds only missing sides across registered symbols so
+// state restored from WAL is preserved without injecting crossing quotes.
+func (sim *MarketSimulator) EnsureMarketLiquidity() {
+	for _, sym := range supportedSymbols {
+		sim.EnsureLiquidity(sym)
+	}
+}
+
 // EnsureLiquidity replenishes any empty book side so matching can continue.
 func (sim *MarketSimulator) EnsureLiquidity(symbol string) {
 	ob, ok := sim.eng.GetOrderBook(symbol)
@@ -106,7 +114,17 @@ func (sim *MarketSimulator) EnsureLiquidity(symbol string) {
 		sim.placeLadder(symbol, engine.Sell, bid)
 	case !hasBid:
 		if ask <= tickSize(symbol) {
-			sim.SeedSymbol(symbol)
+			if ask > 1 {
+				_, _ = sim.eng.ProcessOrder(&engine.Order{
+					ID:        sim.eng.NextOrderID(),
+					Symbol:    symbol,
+					Side:      engine.Buy,
+					Type:      engine.Limit,
+					Price:     1,
+					Amount:    uint64(5 + rand.Intn(25)),
+					Timestamp: time.Now().UnixMilli(),
+				})
+			}
 		} else {
 			sim.placeLadder(symbol, engine.Buy, ask)
 		}

@@ -201,11 +201,26 @@ func TestConcurrentOrders(t *testing.T) {
 func TestOrderValidationAndSafety(t *testing.T) {
 	ob := NewOrderBook("AAPL")
 
-	if _, err := ob.ProcessOrder(&Order{ID: 1, Symbol: "AAPL", Side: Buy, Type: Limit, Price: 100, Amount: MaxOrderAmount + 1}); !errors.Is(err, ErrInvalidOrder) {
-		t.Fatalf("expected ErrInvalidOrder for oversized amount, got %v", err)
+	invalid := []struct {
+		name  string
+		order *Order
+	}{
+		{"nil order", nil},
+		{"zero ID", &Order{ID: 0, Symbol: "AAPL", Side: Buy, Type: Limit, Price: 100, Amount: 10}},
+		{"symbol mismatch", &Order{ID: 1, Symbol: "TSLA", Side: Buy, Type: Limit, Price: 100, Amount: 10}},
+		{"invalid side", &Order{ID: 1, Symbol: "AAPL", Side: Side(9), Type: Limit, Price: 100, Amount: 10}},
+		{"invalid type", &Order{ID: 1, Symbol: "AAPL", Side: Buy, Type: OrderType(9), Price: 100, Amount: 10}},
+		{"zero amount", &Order{ID: 1, Symbol: "AAPL", Side: Buy, Type: Limit, Price: 100, Amount: 0}},
+		{"oversized amount", &Order{ID: 1, Symbol: "AAPL", Side: Buy, Type: Limit, Price: 100, Amount: MaxOrderAmount + 1}},
+		{"zero limit price", &Order{ID: 1, Symbol: "AAPL", Side: Buy, Type: Limit, Price: 0, Amount: 10}},
+		{"oversized limit price", &Order{ID: 1, Symbol: "AAPL", Side: Buy, Type: Limit, Price: MaxOrderPrice + 1, Amount: 10}},
 	}
-	if _, err := ob.ProcessOrder(&Order{ID: 1, Symbol: "TSLA", Side: Buy, Type: Limit, Price: 100, Amount: 10}); !errors.Is(err, ErrInvalidOrder) {
-		t.Fatalf("expected ErrInvalidOrder for symbol mismatch, got %v", err)
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ob.ProcessOrder(tc.order); !errors.Is(err, ErrInvalidOrder) {
+				t.Fatalf("expected ErrInvalidOrder, got %v", err)
+			}
+		})
 	}
 
 	pl := NewPriceLevel(100)
@@ -219,6 +234,133 @@ func TestOrderValidationAndSafety(t *testing.T) {
 
 	if pl.Head != o1 || pl.Tail != o2 || pl.TotalVolume != 30 {
 		t.Fatalf("invalid remove corrupted price level: head=%v tail=%v vol=%d", pl.Head, pl.Tail, pl.TotalVolume)
+	}
+}
+
+func TestEngineMultiSymbolConcurrency(t *testing.T) {
+	eng := NewEngine()
+	symbols := []string{"AAPL", "TSLA", "BTC-USD"}
+	for _, sym := range symbols {
+		eng.RegisterSymbol(sym)
+	}
+
+	var wg sync.WaitGroup
+	for _, sym := range symbols {
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(symbol string) {
+				defer wg.Done()
+				for i := 0; i < 100; i++ {
+					id := eng.NextOrderID()
+					side := Buy
+					if i%2 == 0 {
+						side = Sell
+					}
+					_, _ = eng.ProcessOrder(&Order{
+						ID:     id,
+						Symbol: symbol,
+						Side:   side,
+						Type:   Limit,
+						Price:  uint64(1000 + (i % 15)),
+						Amount: 3,
+					})
+					if i%5 == 0 {
+						eng.GetOpenOrders(symbol)
+					}
+					if i%3 == 0 {
+						_ = eng.CancelOrder(symbol, id)
+					}
+				}
+			}(sym)
+		}
+	}
+	wg.Wait()
+
+	for _, sym := range symbols {
+		ob, _ := eng.GetOrderBook(sym)
+		assertBookInvariants(t, ob)
+	}
+}
+
+func TestOrderBookWALErrorAndEngineReset(t *testing.T) {
+	wal, err := OpenWAL(t.TempDir() + "/engine_wal.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine()
+	eng.RegisterSymbol("AAPL")
+	eng.SetWAL(wal)
+
+	if _, err := eng.ProcessOrder(&Order{ID: eng.NextOrderID(), Symbol: "AAPL", Side: Buy, Type: Limit, Price: 15000, Amount: 10}); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = wal.Close()
+
+	failedID := eng.NextOrderID()
+	if _, err := eng.ProcessOrder(&Order{ID: failedID, Symbol: "AAPL", Side: Sell, Type: Limit, Price: 15000, Amount: 5}); !errors.Is(err, ErrWAL) {
+		t.Fatalf("expected ErrWAL on broken WAL placement, got %v", err)
+	}
+	if err := eng.CancelOrder("AAPL", 1); !errors.Is(err, ErrWAL) {
+		t.Fatalf("expected ErrWAL on broken WAL cancel, got %v", err)
+	}
+
+	ob, _ := eng.GetOrderBook("AAPL")
+	if len(ob.Orders) != 1 || ob.Orders[1].Amount != 10 {
+		t.Fatalf("resting order mutated despite WAL failure: %+v", ob.Orders)
+	}
+	if _, seen := ob.seenOrders[failedID]; seen {
+		t.Fatalf("failed WAL order ID %d must not remain in seenOrders", failedID)
+	}
+
+	wal2, err := OpenWAL(t.TempDir() + "/reset_wal.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wal2.Close()
+	eng.SetWAL(wal2)
+	eng.Reset()
+
+	obReset, _ := eng.GetOrderBook("AAPL")
+	if len(obReset.Orders) != 0 {
+		t.Fatalf("expected empty book after reset, got %d orders", len(obReset.Orders))
+	}
+	if id := eng.NextOrderID(); id != 1 {
+		t.Fatalf("expected NextOrderID reset to 1, got %d", id)
+	}
+}
+
+func TestSeenRingBoundsAndEviction(t *testing.T) {
+	ob := NewOrderBook("AAPL")
+
+	// Place resting order #1 and keep it active on the book across >maxSeenOrders updates.
+	if _, err := ob.ProcessOrder(&Order{ID: 1, Symbol: "AAPL", Side: Buy, Type: Limit, Price: 100, Amount: 5}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate remainder of the ring directly so we can assert wrap-around eviction cleanly in milliseconds.
+	for id := uint64(2); id <= maxSeenOrders; id++ {
+		ob.recordSeen(id)
+	}
+	if len(ob.seenOrders) != maxSeenOrders {
+		t.Fatalf("expected %d tracked IDs, got %d", maxSeenOrders, len(ob.seenOrders))
+	}
+
+	// Next recorded ID must evict order #1 from seenOrders without dropping map bounds.
+	ob.recordSeen(maxSeenOrders + 1)
+	if len(ob.seenOrders) != maxSeenOrders {
+		t.Fatalf("expected seenOrders capped at %d, got %d", maxSeenOrders, len(ob.seenOrders))
+	}
+	if _, stillInSeen := ob.seenOrders[1]; stillInSeen {
+		t.Fatal("expected oldest ID 1 evicted from seenOrders")
+	}
+	// Even after eviction from seenOrders, active resting order #1 remains guarded by ob.Orders.
+	if _, err := ob.ProcessOrder(&Order{ID: 1, Symbol: "AAPL", Side: Buy, Type: Limit, Price: 100, Amount: 5}); !errors.Is(err, ErrDuplicateOrderID) {
+		t.Fatalf("expected active order #1 to reject duplicate ID, got %v", err)
+	}
+	// Order #2 was evicted and is inactive, so seenOrders stays strictly bounded as new orders arrive.
+	ob.recordSeen(maxSeenOrders + 2)
+	if _, stillInSeen := ob.seenOrders[2]; stillInSeen {
+		t.Fatal("expected inactive ID 2 evicted from seenOrders")
 	}
 }
 

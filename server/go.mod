@@ -1,4 +1,4 @@
-module github.com/divya-3005/OME/server
+module github.com/divya-3005/matching-engine-journey/server
 
 go 1.22
 

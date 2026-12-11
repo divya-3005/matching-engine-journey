@@ -64,6 +64,26 @@ func TestWALTailPruningAndAppendability(t *testing.T) {
 			corrupt: `{"action":"PLACE","order":{"id":2,"symbol":"AAPL","side":0,"type":0,"price":0,"amount":0}}` + "\n",
 		},
 		{
+			name:    "PLACE entry with invalid side",
+			corrupt: `{"action":"PLACE","order":{"id":2,"symbol":"AAPL","side":9,"type":0,"price":100,"amount":5}}` + "\n",
+		},
+		{
+			name:    "PLACE entry with invalid type",
+			corrupt: `{"action":"PLACE","order":{"id":2,"symbol":"AAPL","side":0,"type":9,"price":100,"amount":5}}` + "\n",
+		},
+		{
+			name:    "PLACE entry with zero price limit",
+			corrupt: `{"action":"PLACE","order":{"id":2,"symbol":"AAPL","side":0,"type":0,"price":0,"amount":5}}` + "\n",
+		},
+		{
+			name:    "CANCEL entry missing order ID",
+			corrupt: `{"action":"CANCEL","symbol":"AAPL","order_id":0}` + "\n",
+		},
+		{
+			name:    "unknown WAL action",
+			corrupt: `{"action":"BOGUS","symbol":"AAPL"}` + "\n",
+		},
+		{
 			name:      "incomplete record missing newline",
 			corrupt:   `{"action":"PLACE","order":{"id":2,"symbol":"AAPL","side":0,"type":0,"price":101,"amount":5}}`,
 			appendNew: true,

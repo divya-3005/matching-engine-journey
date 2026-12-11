@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/divya-3005/OME/server/engine"
+	"github.com/divya-3005/matching-engine-journey/server/engine"
 )
 
 var supportedSymbols = []string{"AAPL", "TSLA", "BTC-USD"}
@@ -72,7 +72,7 @@ func main() {
 	go hub.Run()
 
 	sim := NewMarketSimulator(eng, hub)
-	sim.SeedMarket()
+	sim.EnsureMarketLiquidity()
 	sim.Start()
 	log.Println("Market simulator active")
 

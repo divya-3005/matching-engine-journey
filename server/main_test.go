@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/divya-3005/OME/server/engine"
+	"github.com/divya-3005/matching-engine-journey/server/engine"
 )
 
 func setupTestServer(t *testing.T) (*engine.Engine, *Hub, *engine.WAL, func()) {
@@ -365,5 +365,39 @@ func TestHandleOptionsPreflight(t *testing.T) {
 	handleOptions(recBad, reqBad)
 	if recBad.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for foreign origin preflight, got %d", recBad.Code)
+	}
+}
+
+func TestResetMarketWALFailureReturns500(t *testing.T) {
+	eng, hub, wal, cleanup := setupTestServer(t)
+	defer cleanup()
+	for _, sym := range supportedSymbols {
+		eng.RegisterSymbol(sym)
+	}
+	sim := NewMarketSimulator(eng, hub)
+	defer sim.Stop()
+	mux := newRouter(eng, hub, sim, wal)
+
+	_ = wal.Close()
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/simulator/reset", nil))
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when WAL truncate fails during reset, got %d", rec.Code)
+	}
+}
+
+func TestResolveConfigHelpers(t *testing.T) {
+	t.Setenv("PORT", "9090")
+	if got := resolvePort(); got != "9090" {
+		t.Fatalf("expected PORT override 9090, got %q", got)
+	}
+
+	t.Setenv("WAL_PATH", "/tmp/custom_wal.log")
+	if got := resolveWALPath(); got != "/tmp/custom_wal.log" {
+		t.Fatalf("expected WAL_PATH override, got %q", got)
+	}
+
+	if dir := resolvePublicDir(); dir == "" {
+		t.Fatal("resolvePublicDir returned empty path")
 	}
 }

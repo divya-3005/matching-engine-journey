@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/divya-3005/OME/server/engine"
+	"github.com/divya-3005/matching-engine-journey/server/engine"
 )
 
 func setupTestSimulator(t *testing.T) (*MarketSimulator, *engine.Engine, *Hub, func()) {
@@ -142,5 +142,33 @@ func TestSimulatorNarrowsWideSpread(t *testing.T) {
 	}
 	if bid < 14000 || ask > 16000 || ask-bid >= 2000 {
 		t.Fatalf("expected narrowed spread within [14000,16000], got bid=%d ask=%d", bid, ask)
+	}
+}
+
+func TestSimulatorEnsureMarketPreservesRecoveredBook(t *testing.T) {
+	sim, eng, _, cleanup := setupTestSimulator(t)
+	defer cleanup()
+
+	for _, sym := range supportedSymbols {
+		eng.RegisterSymbol(sym)
+	}
+
+	// Simulate WAL recovery leaving AAPL at a shifted price ($152.00 / $152.10) while TSLA/BTC-USD are empty.
+	_, _ = eng.ProcessOrder(&engine.Order{ID: 1, Symbol: "AAPL", Side: engine.Buy, Type: engine.Limit, Price: 15200, Amount: 12})
+	_, _ = eng.ProcessOrder(&engine.Order{ID: 2, Symbol: "AAPL", Side: engine.Sell, Type: engine.Limit, Price: 15210, Amount: 15})
+	eng.SetMinOrderID(2)
+
+	sim.EnsureMarketLiquidity()
+
+	aapl, _ := eng.GetOrderBook("AAPL")
+	bids, asks := aapl.GetSnapshot()
+	if len(bids) != 1 || bids[0].Price != 15200 || len(asks) != 1 || asks[0].Price != 15210 {
+		t.Fatalf("EnsureMarketLiquidity clobbered recovered AAPL book: bids=%v asks=%v", bids, asks)
+	}
+
+	tsla, _ := eng.GetOrderBook("TSLA")
+	tBids, tAsks := tsla.GetSnapshot()
+	if len(tBids) != 10 || len(tAsks) != 10 {
+		t.Fatalf("expected empty TSLA book to be seeded cleanly, got bids=%d asks=%d", len(tBids), len(tAsks))
 	}
 }

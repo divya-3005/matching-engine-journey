@@ -282,6 +282,8 @@ function renderOrderBook(data) {
   ui.asksContainer.innerHTML = askLevels.length
     ? askLevels.slice().reverse().map(a => rowHTML(a, 'ask')).join('')
     : '<div class="empty">No resting asks</div>';
+  // Keep best ask anchored near the spread on compact viewports.
+  ui.asksContainer.scrollTop = ui.asksContainer.scrollHeight;
 
   ui.bidsContainer.innerHTML = bidLevels.length
     ? bidLevels.map(b => rowHTML(b, 'bid')).join('')
@@ -498,15 +500,20 @@ document.addEventListener('click', async e => {
   const cancelBtn = e.target.closest('.cancel-btn');
   if (cancelBtn) {
     const id = cancelBtn.dataset.cancelId;
+    cancelBtn.disabled = true;
     try {
       const res = await fetch(`/order?symbol=${state.symbol}&id=${id}`, { method: 'DELETE' });
-      if (res.ok) {
+      if (res.ok || res.status === 404) {
         state.myOrders = state.myOrders.filter(o => String(o.id) !== id);
         renderOpenOrders();
         scheduleBookRefresh();
+      } else {
+        alert(`Cancel failed: ${await res.text()}`);
       }
     } catch (err) {
       console.error('Cancel failed:', err);
+    } finally {
+      cancelBtn.disabled = false;
     }
   }
 });

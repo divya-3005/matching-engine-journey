@@ -1,4 +1,4 @@
-# Order Matching Engine (OME)
+# Order Matching Engine
 
 [![CI](https://github.com/divya-3005/matching-engine-journey/actions/workflows/ci.yml/badge.svg)](https://github.com/divya-3005/matching-engine-journey/actions/workflows/ci.yml)
 [![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://golang.org)
@@ -17,7 +17,7 @@ Measured on Apple M3 (`darwin/arm64`, `Go 1.26.5`):
 ```bash
 goos: darwin
 goarch: arm64
-pkg: github.com/divya-3005/OME/server/engine
+pkg: github.com/divya-3005/matching-engine-journey/server/engine
 cpu: Apple M3
 BenchmarkProcessOrder-8          	 4032619	       319.0 ns/op	     238 B/op	       4 allocs/op
 BenchmarkProcessOrderWithWAL-8   	     208	   5861007 ns/op	     612 B/op	       8 allocs/op
@@ -66,7 +66,7 @@ graph TD
 - **Sorted Price-Level Slices**: Active price levels sit in contiguous sorted slices (`[]*PriceLevel`) searched via binary search (`sort.Search` in $O(\log P)$), favoring CPU cache locality around the inside spread over heap-allocated search trees. Empty trailing slice slots are nil-cleared on pop to avoid pointer retention.
 - **Fixed-Point Arithmetic**: Prices and quantities use integer ticks/cents (`uint64`) bounded by `MaxOrderAmount = 1,000,000,000` and `MaxOrderPrice = 1,000,000,000,000`, avoiding float rounding errors while remaining safely inside JavaScript's exact integer range ($< 2^{53}$).
 - **Per-Symbol Locking**: Each `OrderBook` owns its own `sync.RWMutex` so trading on `AAPL` does not block `TSLA` or `BTC-USD`.
-- **Fail-Closed WAL & Tail Recovery**: `WAL` writes and `fsync`s JSON records before mutating memory. Write or `fsync` failures roll back the partial offset and latch the WAL as broken (returning `503 Service Unavailable`). On startup, `Recover()` replays valid entries, trims torn trailing writes, and refuses to boot on mid-file corruption so acknowledged history is never truncated silently.
+- **Fail-Closed WAL & Tail Recovery**: `WAL` writes and `fsync`s JSON records before mutating memory. Write or `fsync` failures roll back the partial offset and latch the WAL as broken (returning `503 Service Unavailable`). On startup, `Recover()` replays valid entries, trims torn trailing writes, and refuses to boot on mid-file corruption so acknowledged history is never truncated silently. `EnsureMarketLiquidity()` seeds only empty sides on startup so recovered WAL depth is preserved without crossing quotes.
 - **Backpressure-Isolated WebSocket Hub**: Each subscriber gets a 256-message send channel; slow clients are disconnected rather than blocking broadcasts or engine locks.
 - **Self-Trade Prevention & Bounded Deduplication**: Matching skips/cancels aggressive orders that share a non-zero `TraderID` with the resting maker (Cancel-Taker STP). Duplicate order IDs are rejected across a bounded `200,000`-ID circular ring buffer so memory stays constant.
 

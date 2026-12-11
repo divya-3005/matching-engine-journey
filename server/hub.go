@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/divya-3005/OME/server/engine"
+	"github.com/divya-3005/matching-engine-journey/server/engine"
 	"github.com/gorilla/websocket"
 )
 
